@@ -1,0 +1,27 @@
+From 1c37d127224fce98a2c6fd04e891635dfb271065 Mon Sep 17 00:00:00 2001
+From: Hecheng Yu <kde-yyds@qq.com>
+Date: Fri, 27 Mar 2026 18:44:06 +0800
+Subject: sepolicy: Allow oplus camera to access xdsp device
+
+Change-Id: I39cf6e8a6af3ddf82a5e4c9383142b5dee1b1d2b
+---
+ generic/vendor/common/domain.te | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/generic/vendor/common/domain.te b/generic/vendor/common/domain.te
+index 376ec0dba9d0137325c8577fafc37b4cec2db1d3..85426021387630632b50890ebe39d9dfe73b7afe 100644
+--- a/generic/vendor/common/domain.te
++++ b/generic/vendor/common/domain.te
+@@ -91,4 +91,5 @@ neverallow { domain
+ - hal_audio_default
+ - vendor_qvrd_vndr_cam
++- opluscamera_app
+ userdebug_or_eng(` -vendor_usta_app')
+ userdebug_or_eng(` -vendor_ustaservice_app')
+@@ -97,5 +98,5 @@ userdebug_or_eng(` -vendor_snapcam_app')
+ }vendor_xdsp_device:chr_file *;
+ 
+-neverallow { domain -init -vendor_init - ueventd } vendor_xdsp_device:chr_file ~{r_file_perms};
++neverallow { domain -init -vendor_init - ueventd -opluscamera_app } vendor_xdsp_device:chr_file ~{r_file_perms};
+ 
+ neverallow { domain

@@ -1,0 +1,62 @@
+From 020946b4cdb26567de4172f35f72effa848324ed Mon Sep 17 00:00:00 2001
+From: 0mar <omarag9099@gmail.com>
+Date: Mon, 19 Oct 2026 16:12:37 +0000
+Subject: display: Preserve inline writeback property overrides
+
+The display boot script unconditionally enables inline writeback on supported targets, overriding device defaults from vendor.prop. Read the existing property with a default of 1 so devices can disable inline writeback before the composer initializes.
+
+Change-Id: I0bd255a8526583c5e548c3807c3da56189115cf8
+Signed-off-by: 0mar99 <omarag9099@gmail.com>
+---
+ init/init.qti.display_boot.sh | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/init/init.qti.display_boot.sh b/init/init.qti.display_boot.sh
+index d63e32daf39b69794f165a9de6373da24466f996..0566ce158fdbe6d10b806d50414fe5ca306a3eac 100644
+--- a/init/init.qti.display_boot.sh
++++ b/init/init.qti.display_boot.sh
+@@ -33,6 +33,8 @@
+ #
+ 
+ target=`getprop ro.board.platform`
++# Respect device overrides when enabling inline writeback on supported targets.
++inline_writeback=$(getprop vendor.display.enable_inline_writeback 1)
+ if [ -f /sys/devices/soc0/soc_id ]; then
+     soc_hwid=`cat /sys/devices/soc0/soc_id`
+ else
+@@ -58,7 +60,7 @@ case "$target" in
+         setprop vendor.display.thermal.version 1
+         setprop vendor.display.enable_rc_support 1
+         setprop vendor.display.enable_latch_media_content 1
+-        setprop vendor.display.enable_inline_writeback 1
++        setprop vendor.display.enable_inline_writeback "$inline_writeback"
+         setprop vendor.display.timed_render_enable 1
+         setprop vendor.gralloc.hw_supports_ubwcp 0
+         ;;
+@@ -79,7 +81,7 @@ case "$target" in
+         setprop vendor.display.thermal.version 1
+         setprop vendor.display.enable_rc_support 1
+         setprop vendor.display.enable_latch_media_content 1
+-        setprop vendor.display.enable_inline_writeback 1
++        setprop vendor.display.enable_inline_writeback "$inline_writeback"
+         setprop vendor.display.timed_render_enable 1
+         setprop vendor.gralloc.hw_supports_ubwcp 0
+         setprop vendor.display.enable_qsync_idle 1
+@@ -137,7 +139,7 @@ case "$target" in
+         setprop vendor.display.thermal.version 1
+         setprop vendor.display.enable_rc_support 1
+         setprop vendor.display.enable_latch_media_content 1
+-        setprop vendor.display.enable_inline_writeback 1
++        setprop vendor.display.enable_inline_writeback "$inline_writeback"
+         setprop vendor.display.timed_render_enable 1
+         setprop vendor.gralloc.hw_supports_ubwcp 0
+         setprop vendor.display.enable_qsync_idle 1
+@@ -161,7 +163,7 @@ case "$target" in
+         setprop vendor.display.thermal.version 1
+         setprop vendor.display.enable_rc_support 1
+         setprop vendor.display.enable_latch_media_content 1
+-        setprop vendor.display.enable_inline_writeback 1
++        setprop vendor.display.enable_inline_writeback "$inline_writeback"
+         setprop vendor.display.timed_render_enable 1
+         setprop debug.sf.disable_client_composition_cache 0
+         setprop vendor.gralloc.hw_supports_ubwcp 0

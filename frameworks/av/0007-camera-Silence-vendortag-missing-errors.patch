@@ -1,0 +1,30 @@
+From 5781b81e16cc1807951aa559dd9b2477c0c5ee62 Mon Sep 17 00:00:00 2001
+From: realahnet <syedmusicrealise@gmail.com>
+Date: Fri, 24 Jul 2026 09:09:29 +0300
+Subject: camera: Silence vendortag missing errors
+
+* These logs are spammed consistently during the usage of oplus camera.
+---
+ camera/VendorTagDescriptor.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/camera/VendorTagDescriptor.cpp b/camera/VendorTagDescriptor.cpp
+index c12a1a1c881ada09cba0e587d148a081caafd9df..f1f468662b17b635f21ddcbcd48f1f21b91d9765 100644
+--- a/camera/VendorTagDescriptor.cpp
++++ b/camera/VendorTagDescriptor.cpp
+@@ -299,13 +299,13 @@ const SortedVector<String8>* VendorTagDescriptor::getAllSectionNames() const {
+ status_t VendorTagDescriptor::lookupTag(const String8& name, const String8& section, /*out*/uint32_t* tag) const {
+     ssize_t index = mReverseMapping.indexOfKey(section);
+     if (index < 0) {
+-        ALOGE("%s: Section '%s' does not exist.", __FUNCTION__, section.c_str());
++        ALOGV("%s: Section '%s' does not exist.", __FUNCTION__, section.c_str());
+         return BAD_VALUE;
+     }
+ 
+     ssize_t nameIndex = mReverseMapping[index]->indexOfKey(name);
+     if (nameIndex < 0) {
+-        ALOGE("%s: Tag name '%s' does not exist.", __FUNCTION__, name.c_str());
++        ALOGV("%s: Tag name '%s' does not exist.", __FUNCTION__, name.c_str());
+         return BAD_VALUE;
+     }
+ 

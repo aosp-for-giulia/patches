@@ -1,0 +1,25 @@
+From 9af520bb46d467788ed4bb7489d2ca8fe0b6eb6d Mon Sep 17 00:00:00 2001
+From: Quince <quinceroms@gmail.com>
+Date: Mon, 2 Mar 2026 16:30:23 +0100
+Subject: soong: Add com.thundersoft to allowed package list
+
+The oplus-fwk library includes a stub for
+com.thundersoft.security.ContainerManager, which is referenced by OnePlus Gallery. Add the package prefix to the boot JAR allowed list.
+
+Signed-off-by: Quince <quinceroms@gmail.com>
+---
+ scripts/check_boot_jars/package_allowed_list.txt | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/scripts/check_boot_jars/package_allowed_list.txt b/scripts/check_boot_jars/package_allowed_list.txt
+index f8c8bee2d506ef302ecd014dad56810d3e898b65..13fd0b3ce35c2e5b0a85b3995bd707ee3bf28f1d 100644
+--- a/scripts/check_boot_jars/package_allowed_list.txt
++++ b/scripts/check_boot_jars/package_allowed_list.txt
+@@ -302,6 +302,7 @@ net\.oneplus\..*
+ oplus\..*
+ vendor\.oplus\..*
+ com\.oneplus\..*
++com\.thundersoft\..*
+ vendor\.oneplus\..*
+ 
+ # QC adds

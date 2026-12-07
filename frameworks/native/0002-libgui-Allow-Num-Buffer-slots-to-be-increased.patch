@@ -1,0 +1,43 @@
+From 2690bd81fbc2462be780c5a0dcdc77fc797603da Mon Sep 17 00:00:00 2001
+From: realahnet <syedmusicrealise@gmail.com>
+Date: Mon, 29 Jun 2026 01:00:41 +0500
+Subject: libgui: Allow Num Buffer slots to be increased
+
+* Oplus cam depends on this
+---
+ libs/gui/Android.bp                  | 5 ++++-
+ libs/ui/include/ui/BufferQueueDefs.h | 4 ++++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/libs/gui/Android.bp b/libs/gui/Android.bp
+index 7df42d8d81b7be87106b595866d9fcc3d85ec4f2..3cade766a6f75cfc129d68be2f7144f1ee84d060 100644
+--- a/libs/gui/Android.bp
++++ b/libs/gui/Android.bp
+@@ -484,7 +484,10 @@ cc_defaults {
+     cflags: [
+         "-Wall",
+         "-Werror",
+-    ],
++    ] + select(soong_config_variable("libgui", "num_buffer_slots"), {
++        any @ value: ["-DNUM_BUFFER_SLOTS_OVERRIDE=" + value],
++        default: [],
++    }),
+ 
+     cppflags: [
+         "-Wextra",
+diff --git a/libs/ui/include/ui/BufferQueueDefs.h b/libs/ui/include/ui/BufferQueueDefs.h
+index 0fecda9cf1c681b786ca54c21a2835901bd668ee..56824009f5e9c087c1bcebdd8a7c7fd586a0a654 100644
+--- a/libs/ui/include/ui/BufferQueueDefs.h
++++ b/libs/ui/include/ui/BufferQueueDefs.h
+@@ -22,7 +22,11 @@ namespace android {
+         // BufferQueue will keep track of at most this value of buffers.
+         // Attempts at runtime to increase the number of buffers past this
+         // will fail.
++#ifdef NUM_BUFFER_SLOTS_OVERRIDE
++        static constexpr int NUM_BUFFER_SLOTS = NUM_BUFFER_SLOTS_OVERRIDE;
++#else
+         static constexpr int NUM_BUFFER_SLOTS = 64;
++#endif
+ 
+         enum {
+             // A flag returned by dequeueBuffer when the client needs to call

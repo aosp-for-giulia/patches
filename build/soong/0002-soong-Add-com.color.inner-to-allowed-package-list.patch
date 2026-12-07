@@ -1,0 +1,25 @@
+From 68c14968b4460a1f5995b9a11f94fff4f1ad5c67 Mon Sep 17 00:00:00 2001
+From: 0mar99 <omarag9099@gmail.com>
+Date: Fri, 17 Jul 2026 21:12:29 -0600
+Subject: soong: Add com.color.inner to allowed package list
+
+The oplus-fwk library includes a stub for com.color.inner.view, which is referenced by OnePlus Gallery's share sheet fix. Add the package prefix to the boot JAR allowed list.
+
+Change-Id: Ie20decc34dbd63cf2aa953e23b36f52fb5625c8c
+Signed-off-by: 0mar99 <omarag9099@gmail.com>
+---
+ scripts/check_boot_jars/package_allowed_list.txt | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/scripts/check_boot_jars/package_allowed_list.txt b/scripts/check_boot_jars/package_allowed_list.txt
+index 13fd0b3ce35c2e5b0a85b3995bd707ee3bf28f1d..1510019a044e83613becd61a40e1597332c1fdf5 100644
+--- a/scripts/check_boot_jars/package_allowed_list.txt
++++ b/scripts/check_boot_jars/package_allowed_list.txt
+@@ -301,6 +301,7 @@ com\.oplus\..*
+ net\.oneplus\..*
+ oplus\..*
+ vendor\.oplus\..*
++com\.color\.inner\..*
+ com\.oneplus\..*
+ com\.thundersoft\..*
+ vendor\.oneplus\..*

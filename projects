@@ -1,0 +1,7 @@
+frameworks/base
+frameworks/native
+frameworks/av
+device/qcom/sepolicy_vndr/sm8650
+system/sepolicy
+build/soong
+hardware/qcom-caf/sm8650/display
