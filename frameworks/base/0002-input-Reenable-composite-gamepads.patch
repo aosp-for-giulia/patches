@@ -1,0 +1,60 @@
+From eea090a25c02802e63e06b208f3371eeb3eb0e20 Mon Sep 17 00:00:00 2001
+From: RaeBaeXXX <55056816+raebaexxx@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 16:28:06 +0300
+Subject: input: Reenable composite gamepads
+
+Reenable suppressed Bluetooth input devices when their keyboard or gamepad sources become available.
+
+Signed-off-by: 0mar99 <omarag9099@gmail.com>
+---
+ .../server/input/InputManagerService.java       | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/services/core/java/com/android/server/input/InputManagerService.java b/services/core/java/com/android/server/input/InputManagerService.java
+index 6466aad3d2bed9f82cb7eba68cb5e1db3300b755..1ae20978a1fc1830097e87b30e18310d4664468d 100644
+--- a/services/core/java/com/android/server/input/InputManagerService.java
++++ b/services/core/java/com/android/server/input/InputManagerService.java
+@@ -2489,27 +2489,42 @@ public class InputManagerService extends IInputManager.Stub
+         synchronized (mInputDevicesLock) {
+             devices = mInputDevices;
+         }
++        final ArrayList<Integer> devicesToEnable = new ArrayList<>();
+         synchronized (mInputDevicesLock) {
+             for (int i = mSuppressedBluetoothPointers.size() - 1; i >= 0; i--) {
+                 final int trackedId = mSuppressedBluetoothPointers.keyAt(i);
+                 boolean stillPresent = false;
++                boolean hasRealInputSources = false;
+                 for (InputDevice device : devices) {
+                     if (device.getId() == trackedId) {
+                         stillPresent = true;
++                        hasRealInputSources = (device.getSources()
++                                & (InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_GAMEPAD
++                                        | InputDevice.SOURCE_JOYSTICK)) != 0;
+                         break;
+                     }
+                 }
+                 if (!stillPresent) {
+                     mSuppressedBluetoothPointers.removeAt(i);
++                } else if (hasRealInputSources) {
++                    // A composite device may be suppressed before all of its subdevices
++                    // (for example, the gamepad part of a controller) have been added.
++                    // Once it exposes keyboard or gamepad sources, it is not a fake pointer.
++                    mSuppressedBluetoothPointers.removeAt(i);
++                    devicesToEnable.add(trackedId);
+                 }
+             }
+         }
++        for (int id : devicesToEnable) {
++            mNative.enableInputDevice(id);
++        }
+         for (InputDevice device : devices) {
+             final int id = device.getId();
+             if ((device.getSources() & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE) {
+                 continue;
+             }
+-            if ((device.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD) {
++            if ((device.getSources() & (InputDevice.SOURCE_KEYBOARD
++                    | InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK)) != 0) {
+                 continue;
+             }
+             final String btAddress = mNative.getBluetoothAddress(id);
