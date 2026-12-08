@@ -1,0 +1,284 @@
+From db32f57246e26fe03d0a95d1d835845edc807e88 Mon Sep 17 00:00:00 2001
+From: 0mar99 <omarag9099@gmail.com>
+Date: Tue, 8 Dec 2026 19:05:15 +0000
+Subject: [PATCH] Telephony: Avoid early teardown for released network requests
+
+Releasing the final IMS request on a secondary SIM can tear down its data call with PREFERRED_DATA_SWITCHED while the preferred SIM stays the same. Leave ordinary releases to ConnectivityService and request immediate teardown when telephony changes the phone assignment.
+
+Cover IMS release on the non-preferred SIM and preserve teardown for preferred data switches.
+
+Change-Id: I92f6db8815e4c9ef85711512f6c3b7bac39b1ef4
+Signed-off-by: 0mar99 <omarag9099@gmail.com>
+---
+ .../internal/telephony/data/DataNetwork.java  | 36 ++++++++++++-------
+ .../telephony/data/DataNetworkController.java | 22 +++++++++---
+ .../data/TelephonyNetworkProvider.java        |  2 +-
+ .../data/DataNetworkControllerTest.java       | 22 ++++++++++--
+ .../data/TelephonyNetworkProviderTest.java    | 29 ++++++++++-----
+ 5 files changed, 84 insertions(+), 27 deletions(-)
+
+diff --git a/src/java/com/android/internal/telephony/data/DataNetwork.java b/src/java/com/android/internal/telephony/data/DataNetwork.java
+index 4fe1011d9c9c36619e0de49198033a1b7de57fe3..1665e3d8fa80d29c08d22c133304e45f8136276a 100644
+--- a/src/java/com/android/internal/telephony/data/DataNetwork.java
++++ b/src/java/com/android/internal/telephony/data/DataNetwork.java
+@@ -1422,7 +1422,7 @@ public class DataNetwork extends StateMachine {
+                 }
+                 case EVENT_DETACH_NETWORK_REQUEST: {
+                     onDetachNetworkRequest((TelephonyNetworkRequest) msg.obj,
+-                            msg.arg1 != 0 /* shouldRetry */);
++                            msg.arg1 != 0 /* shouldRetry */, msg.arg2 != 0 /* isRoutingChange */);
+                     updateNetworkScore();
+                     break;
+                 }
+@@ -2181,9 +2181,10 @@ public class DataNetwork extends StateMachine {
+      *
+      * @param networkRequest Network request to detach.
+      * @param shouldRetry {@code true} if the detached network request should be retried.
++     * @param isRoutingChange Whether the provider changed where the request applies.
+      */
+     private void onDetachNetworkRequest(@NonNull TelephonyNetworkRequest networkRequest,
+-            boolean shouldRetry) {
++            boolean shouldRetry, boolean isRoutingChange) {
+         mAttachedNetworkRequestList.remove(networkRequest);
+         // Check if the network request still belongs to this network, because
+         // during data switch, the network request can be attached to other network
+@@ -2200,13 +2201,13 @@ public class DataNetwork extends StateMachine {
+             }
+         }
+ 
+-        if (mAttachedNetworkRequestList.isEmpty()) {
+-            log("All network requests are detached.");
++        if (!mAttachedNetworkRequestList.isEmpty()) {
++            return;
++        }
+ 
+-            // If there is no network request attached, and we are not preferred data phone, then
+-            // this detach is likely due to temp DDS switch. We should tear down the network when
+-            // all requests are detached so the other network on preferred data sub can be
+-            // established properly.
++        log("All network requests are detached.");
++        if (isRoutingChange) {
++            // Free the old data connection so the preferred data phone can establish its network.
+             int preferredDataPhoneId = PhoneSwitcher.getInstance().getPreferredDataPhoneId();
+             if (preferredDataPhoneId != SubscriptionManager.INVALID_PHONE_INDEX
+                     && preferredDataPhoneId != mPhone.getPhoneId()) {
+@@ -2216,19 +2217,30 @@ public class DataNetwork extends StateMachine {
+     }
+ 
+     /**
+-     * Detach the network request from this data network. Note that this will not tear down the
+-     * network.
++     * Detach the network request and leave cleanup to ConnectivityService.
+      *
+      * @param networkRequest Network request to detach.
+      * @param shouldRetry {@code true} if the detached network request should be retried.
+      */
+     public void detachNetworkRequest(@NonNull TelephonyNetworkRequest networkRequest,
+             boolean shouldRetry) {
++        detachNetworkRequest(networkRequest, shouldRetry, false /* isRoutingChange */);
++    }
++
++    /**
++     * Detach the network request, allowing early teardown after a change in its phone assignment.
++     *
++     * @param networkRequest Network request to detach.
++     * @param shouldRetry {@code true} if the detached network request should be retried.
++     * @param isRoutingChange Whether the provider changed where the request applies.
++     */
++    void detachNetworkRequest(@NonNull TelephonyNetworkRequest networkRequest,
++            boolean shouldRetry, boolean isRoutingChange) {
+         if (getCurrentState() == null || isDisconnected()) {
+             return;
+         }
+-        sendMessage(obtainMessage(EVENT_DETACH_NETWORK_REQUEST, shouldRetry ? 1 : 0, 0,
+-                networkRequest));
++        sendMessage(obtainMessage(EVENT_DETACH_NETWORK_REQUEST, shouldRetry ? 1 : 0,
++                isRoutingChange ? 1 : 0, networkRequest));
+     }
+ 
+     /**
+diff --git a/src/java/com/android/internal/telephony/data/DataNetworkController.java b/src/java/com/android/internal/telephony/data/DataNetworkController.java
+index 2e9527564cbdced98c56af1c99cec58702fa81ed..c6054ec18426334dd5f9fede7917c42c971e96b3 100644
+--- a/src/java/com/android/internal/telephony/data/DataNetworkController.java
++++ b/src/java/com/android/internal/telephony/data/DataNetworkController.java
+@@ -1169,7 +1169,8 @@ public class DataNetworkController extends Handler {
+                 onReevaluateExistingDataNetworks(reason);
+                 break;
+             case EVENT_REMOVE_NETWORK_REQUEST:
+-                onRemoveNetworkRequest((TelephonyNetworkRequest) msg.obj);
++                onRemoveNetworkRequest((TelephonyNetworkRequest) msg.obj,
++                        msg.arg1 != 0 /* isRoutingChange */);
+                 break;
+             case EVENT_VOICE_CALL_ENDED:
+                 // In some cases we need to tear down network after call ends. For example, when
+@@ -2647,10 +2648,23 @@ public class DataNetworkController extends Handler {
+      * @param networkRequest Network request
+      */
+     public void removeNetworkRequest(@NonNull TelephonyNetworkRequest networkRequest) {
+-        sendMessage(obtainMessage(EVENT_REMOVE_NETWORK_REQUEST, networkRequest));
++        removeNetworkRequest(networkRequest, false /* isRoutingChange */);
+     }
+ 
+-    private void onRemoveNetworkRequest(@NonNull TelephonyNetworkRequest request) {
++    /**
++     * Remove a network request, allowing early teardown if the request's phone assignment changed.
++     *
++     * @param networkRequest Network request
++     * @param isRoutingChange Whether the provider changed where the request applies.
++     */
++    void removeNetworkRequest(@NonNull TelephonyNetworkRequest networkRequest,
++            boolean isRoutingChange) {
++        sendMessage(obtainMessage(EVENT_REMOVE_NETWORK_REQUEST, isRoutingChange ? 1 : 0, 0,
++                networkRequest));
++    }
++
++    private void onRemoveNetworkRequest(@NonNull TelephonyNetworkRequest request,
++            boolean isRoutingChange) {
+         if (!mAllNetworkRequestList.remove(request)) {
+             loge("onRemoveNetworkRequest: Network request does not exist. " + request);
+             return;
+@@ -2664,7 +2678,7 @@ public class DataNetworkController extends Handler {
+ 
+         if (request.getAttachedNetwork() != null) {
+             request.getAttachedNetwork().detachNetworkRequest(
+-                    request, false /* shouldRetry */);
++                    request, false /* shouldRetry */, isRoutingChange);
+         }
+ 
+         request.setState(TelephonyNetworkRequest.REQUEST_STATE_UNSATISFIED);
+diff --git a/src/java/com/android/internal/telephony/data/TelephonyNetworkProvider.java b/src/java/com/android/internal/telephony/data/TelephonyNetworkProvider.java
+index b117e7253a6ca1eeb96a8b48cf102c5e48d1bdb3..e00a62fb8d80c72f59b2337038f5e4a3157a27ea 100644
+--- a/src/java/com/android/internal/telephony/data/TelephonyNetworkProvider.java
++++ b/src/java/com/android/internal/telephony/data/TelephonyNetworkProvider.java
+@@ -220,7 +220,7 @@ public class TelephonyNetworkProvider extends NetworkProvider implements Network
+ 
+                 if (oldPhoneId != SubscriptionManager.INVALID_PHONE_INDEX) {
+                     PhoneFactory.getPhone(oldPhoneId).getDataNetworkController()
+-                            .removeNetworkRequest(request);
++                            .removeNetworkRequest(request, true /* isRoutingChange */);
+                 }
+ 
+                 if (newPhoneId != SubscriptionManager.INVALID_PHONE_INDEX) {
+diff --git a/tests/telephonytests/src/com/android/internal/telephony/data/DataNetworkControllerTest.java b/tests/telephonytests/src/com/android/internal/telephony/data/DataNetworkControllerTest.java
+index af26b54f0e49ac274ae3bf5c998bc1fab36721c9..b4d5650769703e87f3b5f9014b065e326161c36b 100644
+--- a/tests/telephonytests/src/com/android/internal/telephony/data/DataNetworkControllerTest.java
++++ b/tests/telephonytests/src/com/android/internal/telephony/data/DataNetworkControllerTest.java
+@@ -5561,6 +5561,24 @@ public class DataNetworkControllerTest extends TelephonyTest {
+         assertThat(dataNetworkList.get(0).isConnected()).isTrue();
+     }
+ 
++    @Test
++    public void testReleaseImsRequestOnNonPreferredPhone() throws Exception {
++        doReturn(1).when(mPhoneSwitcher).getPreferredDataPhoneId();
++        TelephonyNetworkRequest request = createNetworkRequest(
++                NetworkCapabilities.NET_CAPABILITY_IMS);
++        mDataNetworkControllerUT.addNetworkRequest(request);
++        processAllMessages();
++        verifyConnectedNetworkHasCapabilities(NetworkCapabilities.NET_CAPABILITY_IMS);
++
++        mDataNetworkControllerUT.removeNetworkRequest(request);
++        processAllMessages();
++
++        List<DataNetwork> dataNetworks = getDataNetworks();
++        assertThat(dataNetworks).hasSize(1);
++        assertThat(dataNetworks.get(0).getAttachedNetworkRequestList()).isEmpty();
++        assertThat(dataNetworks.get(0).isConnected()).isTrue();
++    }
++
+     @Test
+     public void testTempDdsSwitchTearDown() throws Exception {
+         TelephonyNetworkRequest request = createNetworkRequest(
+@@ -5571,8 +5589,8 @@ public class DataNetworkControllerTest extends TelephonyTest {
+         // this slot is 0, modem preferred on slot 1
+         doReturn(1).when(mPhoneSwitcher).getPreferredDataPhoneId();
+ 
+-        // Simulate telephony network factory remove request due to switch.
+-        mDataNetworkControllerUT.removeNetworkRequest(request);
++        // The telephony network provider moves the request to the preferred phone.
++        mDataNetworkControllerUT.removeNetworkRequest(request, true /* isRoutingChange */);
+         processAllMessages();
+ 
+         // Data should be torn down on this non-preferred sub.
+diff --git a/tests/telephonytests/src/com/android/internal/telephony/data/TelephonyNetworkProviderTest.java b/tests/telephonytests/src/com/android/internal/telephony/data/TelephonyNetworkProviderTest.java
+index a142b3739ace946683701018a2630799d0acd979..76e0b754b198534cc6d247bab39acdcf6788cd66 100644
+--- a/tests/telephonytests/src/com/android/internal/telephony/data/TelephonyNetworkProviderTest.java
++++ b/tests/telephonytests/src/com/android/internal/telephony/data/TelephonyNetworkProviderTest.java
+@@ -19,7 +19,9 @@ package com.android.internal.telephony.data;
+ import static com.google.common.truth.Truth.assertThat;
+ 
+ import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyBoolean;
+ import static org.mockito.ArgumentMatchers.anyInt;
++import static org.mockito.ArgumentMatchers.eq;
+ import static org.mockito.Mockito.clearInvocations;
+ import static org.mockito.Mockito.doAnswer;
+ import static org.mockito.Mockito.doReturn;
+@@ -195,16 +197,22 @@ public class TelephonyNetworkProviderTest extends TelephonyTest {
+      *
+      * @param phoneId The id of the phone that the request is supposed to send
+      * @param request The network request
++     * @param isRoutingChange Whether the request was reassigned to another phone
+      */
+-    private void verifyRequestReleasedOnPhone(int phoneId, @NonNull NetworkRequest request) {
++    private void verifyRequestReleasedOnPhone(int phoneId, @NonNull NetworkRequest request,
++            boolean isRoutingChange) {
+         ArgumentCaptor<TelephonyNetworkRequest> requestCaptor =
+                 ArgumentCaptor.forClass(TelephonyNetworkRequest.class);
+ 
+         for (Phone phone : PhoneFactory.getPhones()) {
+             if (phone.getPhoneId() == phoneId) {
+-                verify(phone.getDataNetworkController(), times(1)
+-                        .description("Did not remove on phone " + phoneId))
+-                        .removeNetworkRequest(requestCaptor.capture());
++                DataNetworkController controller = verify(phone.getDataNetworkController(),
++                        times(1).description("Did not remove on phone " + phoneId));
++                if (isRoutingChange) {
++                    controller.removeNetworkRequest(requestCaptor.capture(), eq(true));
++                } else {
++                    controller.removeNetworkRequest(requestCaptor.capture());
++                }
+                 assertThat(requestCaptor.getValue().getNativeNetworkRequest()).isEqualTo(request);
+             } else {
+                 verifyNoRequestReleasedOnPhone(phone.getPhoneId());
+@@ -229,9 +237,14 @@ public class TelephonyNetworkProviderTest extends TelephonyTest {
+      * @param phoneId The phone id
+      */
+     private void verifyNoRequestReleasedOnPhone(int phoneId) {
+-        verify(PhoneFactory.getPhone(phoneId).getDataNetworkController(), never()
++        DataNetworkController controller =
++                PhoneFactory.getPhone(phoneId).getDataNetworkController();
++        verify(controller, never()
+                 .description("Should not release on phone " + phoneId))
+                 .removeNetworkRequest(any(TelephonyNetworkRequest.class));
++        verify(controller, never()
++                .description("Should not move from phone " + phoneId))
++                .removeNetworkRequest(any(TelephonyNetworkRequest.class), anyBoolean());
+     }
+ 
+     @Before
+@@ -320,7 +333,7 @@ public class TelephonyNetworkProviderTest extends TelephonyTest {
+         // Now release the network request.
+         mTelephonyNetworkProvider.onNetworkUnneeded(request);
+         // Should release on phone 0
+-        verifyRequestReleasedOnPhone(0, request);
++        verifyRequestReleasedOnPhone(0, request, false /* isRoutingChange */);
+         resetInvocations();
+ 
+         // Release the same request again should not result in another remove
+@@ -387,14 +400,14 @@ public class TelephonyNetworkProviderTest extends TelephonyTest {
+         // Now switch from phone 0 to phone 1
+         setPreferredDataPhone(1);
+         mPhoneSwitcherCallback.onPreferredDataPhoneIdChanged(1);
+-        verifyRequestReleasedOnPhone(0, request);
++        verifyRequestReleasedOnPhone(0, request, true /* isRoutingChange */);
+         verifyRequestSentOnPhone(1, request);
+         resetInvocations();
+ 
+         // Now switch back to phone 0
+         setPreferredDataPhone(0);
+         mPhoneSwitcherCallback.onPreferredDataPhoneIdChanged(0);
+-        verifyRequestReleasedOnPhone(1, request);
++        verifyRequestReleasedOnPhone(1, request, true /* isRoutingChange */);
+         verifyRequestSentOnPhone(0, request);
+     }
+ 

@@ -1,6 +1,7 @@
 frameworks/base
 frameworks/native
 frameworks/av
+frameworks/opt/telephony
 device/qcom/sepolicy_vndr/sm8650
 system/sepolicy
 build/soong
