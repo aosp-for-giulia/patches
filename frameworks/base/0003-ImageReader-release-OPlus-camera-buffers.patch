@@ -1,0 +1,130 @@
+From 2dd197d3b36f17bc003e64ea93f35c3e1a89b0b6 Mon Sep 17 00:00:00 2001
+From: 0mar99 <omarag9099@gmail.com>
+Date: Mon, 21 Dec 2026 17:03:47 +0000
+Subject: ImageReader: Release OPlus camera buffers through the platform
+ wrapper
+
+Keep the reflective APS entry point and delegate to getHardwareBuffer(). GraphicBufferWrapper already stores the strong reference expected by APS and registers a native finalizer. The separate holder survived every close and kept camera DMA buffers alive across sessions.
+
+Signed-off-by: 0mar99 <omarag9099@gmail.com>
+---
+ .../java/android/hardware/HardwareBuffer.java | 22 ++-------------
+ core/java/android/media/ImageReader.java      | 10 ++-----
+ core/jni/android_media_ImageReader.cpp        | 28 -------------------
+ 3 files changed, 5 insertions(+), 55 deletions(-)
+
+diff --git a/core/java/android/hardware/HardwareBuffer.java b/core/java/android/hardware/HardwareBuffer.java
+index 8ce5b56af6c0..b132fd4ac67d 100644
+--- a/core/java/android/hardware/HardwareBuffer.java
++++ b/core/java/android/hardware/HardwareBuffer.java
+@@ -400,19 +400,6 @@ public final class HardwareBuffer implements Parcelable, AutoCloseable {
+         mCloseGuard.open("HardwareBuffer.close");
+     }
+ 
+-    /**
+-     * Private use only. Called from JNI (ImageReader$SurfaceImage#nativeGetOplusHardwareBuffer)
+-     * with a native object that is an {@code sp<GraphicBuffer>} holder rather than an
+-     * {@code AHardwareBuffer}. Mirrors the stock OnePlus framework's {@code (JZ)V} constructor:
+-     * it intentionally skips nEstimateSize()/registerNativeAllocation(), which assume an
+-     * AHardwareBuffer; the native holder's lifetime is managed by the OnePlus camera (APS) side.
+-     * The boolean argument only selects this overload.
+-     */
+-    private HardwareBuffer(long nativeObject, boolean isGraphicBufferHolder) {
+-        mNativeObject = nativeObject;
+-        mCloseGuard.open("HardwareBuffer.close");
+-    }
+-
+     @Override
+     protected void finalize() throws Throwable {
+         try {
+@@ -501,13 +488,8 @@ public final class HardwareBuffer implements Parcelable, AutoCloseable {
+         if (!isClosed()) {
+             mCloseGuard.close();
+             mNativeObject = 0;
+-            // mCleaner is null for buffers created via the HardwareBuffer(long, boolean)
+-            // ctor (OnePlus sp<GraphicBuffer> holder); their native lifetime is owned by
+-            // the caller, so there is nothing to free here.
+-            if (mCleaner != null) {
+-                mCleaner.run();
+-                mCleaner = null;
+-            }
++            mCleaner.run();
++            mCleaner = null;
+         }
+     }
+ 
+diff --git a/core/java/android/media/ImageReader.java b/core/java/android/media/ImageReader.java
+index b51dbdf1936b..6fffb03d42a6 100644
+--- a/core/java/android/media/ImageReader.java
++++ b/core/java/android/media/ImageReader.java
+@@ -1295,13 +1295,10 @@ public class ImageReader implements AutoCloseable {
+             return nativeGetHardwareBuffer();
+         }
+ 
+-        // OnePlus camera (APS) extension: returns a HardwareBuffer whose native object is an
+-        // sp<GraphicBuffer> holder (the layout APS expects for the picture_metadata stream),
+-        // not an AHardwareBuffer. The OnePlus camera SDK calls this reflectively; without it
+-        // the SDK falls back to getHardwareBuffer() and APS reads a malformed metadata size.
++        // The OPlus camera SDK calls this by reflection. The platform wrapper already
++        // holds the sp<GraphicBuffer> APS expects and releases it on HardwareBuffer.close().
+         public HardwareBuffer getOplusHardwareBuffer() {
+-            throwISEIfImageIsInvalid();
+-            return nativeGetOplusHardwareBuffer();
++            return getHardwareBuffer();
+         }
+ 
+         @Override
+@@ -1459,7 +1456,6 @@ public class ImageReader implements AutoCloseable {
+         private synchronized native int nativeGetFormat(int readerFormat);
+         private synchronized native int nativeGetFenceFd();
+         private synchronized native HardwareBuffer nativeGetHardwareBuffer();
+-        private synchronized native HardwareBuffer nativeGetOplusHardwareBuffer();
+     }
+ 
+     private synchronized native void nativeInit(Object weakSelf, int w, int h, int maxImgs,
+diff --git a/core/jni/android_media_ImageReader.cpp b/core/jni/android_media_ImageReader.cpp
+index c535543d5968..58682b0407b9 100644
+--- a/core/jni/android_media_ImageReader.cpp
++++ b/core/jni/android_media_ImageReader.cpp
+@@ -1035,32 +1035,6 @@ static jobject Image_getHardwareBuffer(JNIEnv* env, jobject thiz) {
+     // to link against libandroid.so
+     return android_hardware_HardwareBuffer_createFromAHardwareBuffer(env, b);
+ }
+-
+-// OnePlus camera (APS) extension. Mirrors stock libandroid_runtime's
+-// nativeGetOplusHardwareBuffer: hands back a HardwareBuffer whose native object is a
+-// heap-allocated sp<GraphicBuffer> holder (NOT an AHardwareBuffer*), constructed via the
+-// HardwareBuffer(long, boolean) ctor which skips AHardwareBuffer-based size/finalizer setup.
+-// The OnePlus camera SDK reads mNativeObject expecting this sp<GraphicBuffer> layout; the
+-// standard getHardwareBuffer() layout makes APS read a malformed camera_metadata size.
+-static jobject Image_getOplusHardwareBuffer(JNIEnv* env, jobject thiz) {
+-    BufferItem* buffer = Image_getBufferItem(env, thiz);
+-    if (buffer == nullptr || buffer->mGraphicBuffer == nullptr) {
+-        jniThrowException(env, "java/lang/IllegalStateException",
+-                "Image is not initialized");
+-        return NULL;
+-    }
+-    static jclass sHbClass = nullptr;
+-    static jmethodID sHbHolderCtor = nullptr;
+-    if (sHbClass == nullptr) {
+-        jclass c = env->FindClass("android/hardware/HardwareBuffer");
+-        sHbClass = (jclass) env->NewGlobalRef(c);
+-        sHbHolderCtor = env->GetMethodID(sHbClass, "<init>", "(JZ)V");
+-    }
+-    // Strong-ref'd holder; lifetime owned by the OnePlus APS side (matches stock behavior).
+-    sp<GraphicBuffer>* holder = new sp<GraphicBuffer>(buffer->mGraphicBuffer);
+-    return env->NewObject(sHbClass, sHbHolderCtor,
+-            reinterpret_cast<jlong>(holder), JNI_TRUE);
+-}
+ #endif
+ 
+ } // extern "C"
+@@ -1095,8 +1069,6 @@ static const JNINativeMethod gImageMethods[] = {
+ #ifdef __ANDROID__
+         {"nativeGetHardwareBuffer", "()Landroid/hardware/HardwareBuffer;",
+          (void*)Image_getHardwareBuffer},
+-        {"nativeGetOplusHardwareBuffer", "()Landroid/hardware/HardwareBuffer;",
+-         (void*)Image_getOplusHardwareBuffer},
+ #endif
+ };
+ 
