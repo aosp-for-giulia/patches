@@ -6,3 +6,5 @@ device/qcom/sepolicy_vndr/sm8650
 system/sepolicy
 build/soong
 hardware/qcom-caf/sm8650/display
+hardware/google/pixel
+hardware/lineage/interfaces

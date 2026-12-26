@@ -1,0 +1,162 @@
+From a4aa8e61ecdcf42132d63e63f76d70ce82f44036 Mon Sep 17 00:00:00 2001
+From: 0mar99 <omarag9099@gmail.com>
+Date: Sat, 26 Dec 2026 03:08:28 +0000
+Subject: power-libperfmgr: Use session ADPF profile for uclamp and GPU
+ capacity votes
+
+Look up the session's ProcessTag or SessionTag ADPF profile in PowerSessionManager::applyUclampLocked and applyGpuVotesLocked instead of hardcoding the default profile, check the boolean value of mGpuBoostOn rather than optional engagement, guard optional UclampMax_EfficientOffset reads in SessionTaskMap, and add the tagged GetAdpfProfile overload to MockHintManager.
+
+Signed-off-by: 0mar99 <omarag9099@gmail.com>
+---
+ power-libperfmgr/aidl/PowerSessionManager.cpp | 76 +++++++++++--------
+ power-libperfmgr/aidl/PowerSessionManager.h   |  3 +
+ power-libperfmgr/aidl/SessionTaskMap.cpp      |  3 +-
+ .../aidl/tests/mocks/MockHintManager.h        |  2 +
+ 4 files changed, 53 insertions(+), 31 deletions(-)
+
+diff --git a/power-libperfmgr/aidl/PowerSessionManager.cpp b/power-libperfmgr/aidl/PowerSessionManager.cpp
+index d48140a79d44c9c07b17fa3bfcd5b7e67b63f57a..32706ed2fb2f12e35a86fb6ecfc61f0e252f01ee 100644
+--- a/power-libperfmgr/aidl/PowerSessionManager.cpp
++++ b/power-libperfmgr/aidl/PowerSessionManager.cpp
+@@ -519,43 +519,58 @@ void PowerSessionManager<HintManagerT>::handleEvent(const EventSessionTimeout &e
+     applyCpuAndGpuVotes(eventTimeout.sessionId, tNow);
+ }
+ 
++template <class HintManagerT>
++std::shared_ptr<::android::perfmgr::AdpfConfig>
++PowerSessionManager<HintManagerT>::getAdpfProfileLocked(
++        const SessionValueEntry &sessionVal) const {
++    const std::string profileTag = sessionVal.procTag == ProcessTag::DEFAULT
++                                           ? toString(sessionVal.tag)
++                                           : toString(sessionVal.procTag);
++    auto config = HintManagerT::GetInstance()->GetAdpfProfile(profileTag);
++    if (!config) {
++        config = HintManagerT::GetInstance()->GetAdpfProfile();
++    }
++    return config;
++}
++
+ template <class HintManagerT>
+ void PowerSessionManager<HintManagerT>::applyUclampLocked(
+         int64_t sessionId, std::chrono::steady_clock::time_point timePoint) {
+-    auto config = HintManagerT::GetInstance()->GetAdpfProfile();
+-    {
+-        // TODO(kevindubois) un-indent this in followup patch to reduce churn.
+-        auto sessValPtr = mSessionTaskMap.findSession(sessionId);
+-        if (nullptr == sessValPtr) {
+-            return;
+-        }
++    auto sessValPtr = mSessionTaskMap.findSession(sessionId);
++    if (nullptr == sessValPtr) {
++        return;
++    }
+ 
+-        if (!config->mUclampMinOn) {
+-            ALOGV("PowerSessionManager::set_uclamp: skip");
+-        } else {
+-            auto &threadList = mSessionTaskMap.getTaskIds(sessionId);
+-            auto tidIter = threadList.begin();
+-            while (tidIter != threadList.end()) {
+-                UclampRange uclampRange;
+-                mSessionTaskMap.getTaskVoteRange(*tidIter, timePoint, uclampRange,
+-                                                 config->mUclampMaxEfficientBase,
+-                                                 config->mUclampMaxEfficientOffset);
+-                int stat = set_uclamp(*tidIter, uclampRange);
+-                if (stat == ESRCH) {
+-                    ALOGV("Removing dead thread %d from hint session %s.", *tidIter,
+-                          sessValPtr->idString.c_str());
+-                    if (mSessionTaskMap.removeDeadTaskSessionMap(sessionId, *tidIter)) {
+-                        ALOGV("Removed dead thread-session map.");
+-                    }
+-                    tidIter = threadList.erase(tidIter);
+-                } else {
+-                    tidIter++;
++    auto config = getAdpfProfileLocked(*sessValPtr);
++    if (nullptr == config) {
++        return;
++    }
++
++    if (!config->mUclampMinOn) {
++        ALOGV("PowerSessionManager::set_uclamp: skip");
++    } else {
++        auto &threadList = mSessionTaskMap.getTaskIds(sessionId);
++        auto tidIter = threadList.begin();
++        while (tidIter != threadList.end()) {
++            UclampRange uclampRange;
++            mSessionTaskMap.getTaskVoteRange(*tidIter, timePoint, uclampRange,
++                                             config->mUclampMaxEfficientBase,
++                                             config->mUclampMaxEfficientOffset);
++            int stat = set_uclamp(*tidIter, uclampRange);
++            if (stat == ESRCH) {
++                ALOGV("Removing dead thread %d from hint session %s.", *tidIter,
++                      sessValPtr->idString.c_str());
++                if (mSessionTaskMap.removeDeadTaskSessionMap(sessionId, *tidIter)) {
++                    ALOGV("Removed dead thread-session map.");
+                 }
++                tidIter = threadList.erase(tidIter);
++            } else {
++                tidIter++;
+             }
+         }
+-
+-        sessValPtr->lastUpdatedTime = timePoint;
+     }
++
++    sessValPtr->lastUpdatedTime = timePoint;
+ }
+ 
+ template <class HintManagerT>
+@@ -566,7 +581,8 @@ void PowerSessionManager<HintManagerT>::applyGpuVotesLocked(
+         return;
+     }
+ 
+-    auto const gpuVotingOn = HintManagerT::GetInstance()->GetAdpfProfile()->mGpuBoostOn;
++    auto config = getAdpfProfileLocked(*sessValPtr);
++    auto const gpuVotingOn = config ? config->mGpuBoostOn.value_or(false) : false;
+     if (mGpuCapacityNode && gpuVotingOn) {
+         auto const capacity = mSessionTaskMap.getSessionsGpuCapacity(timePoint);
+         (*mGpuCapacityNode)->set_gpu_capacity(capacity);
+diff --git a/power-libperfmgr/aidl/PowerSessionManager.h b/power-libperfmgr/aidl/PowerSessionManager.h
+index a77704b967c4e5dc0ef0d329af0a62235632001f..4a5921f87d94d03f83bd4235709cdc77ce20b8cf 100644
+--- a/power-libperfmgr/aidl/PowerSessionManager.h
++++ b/power-libperfmgr/aidl/PowerSessionManager.h
+@@ -118,6 +118,9 @@ class PowerSessionManager : public Immobile {
+     TemplatePriorityQueueWorker<EventSessionTimeout> mEventSessionTimeoutWorker;
+ 
+     // Calculate uclamp range
++    std::shared_ptr<::android::perfmgr::AdpfConfig> getAdpfProfileLocked(
++            const SessionValueEntry &sessionVal) const REQUIRES(mSessionTaskMapMutex);
++
+     void applyUclampLocked(int64_t sessionId, std::chrono::steady_clock::time_point timePoint)
+             REQUIRES(mSessionTaskMapMutex);
+ 
+diff --git a/power-libperfmgr/aidl/SessionTaskMap.cpp b/power-libperfmgr/aidl/SessionTaskMap.cpp
+index db4f12c347acb97f8ef67efdd5a10ff4b68acf7e..17e8d0d649c90525014ba6b69aa91ddf1a2be597 100644
+--- a/power-libperfmgr/aidl/SessionTaskMap.cpp
++++ b/power-libperfmgr/aidl/SessionTaskMap.cpp
+@@ -93,7 +93,8 @@ void SessionTaskMap::getTaskVoteRange(pid_t taskId, std::chrono::steady_clock::t
+             continue;
+         }
+         sessInTask->votes->getUclampRange(range, timeNow);
+-        if (sessInTask->isPowerEfficient && uclampMaxEfficientBase.has_value()) {
++        if (sessInTask->isPowerEfficient && uclampMaxEfficientBase.has_value() &&
++            uclampMaxEfficientOffset.has_value()) {
+             range.uclampMax = std::min(range.uclampMax,
+                                        sessInTask->votes->allTimedOut(timeNow)
+                                                ? *uclampMaxEfficientBase
+diff --git a/power-libperfmgr/aidl/tests/mocks/MockHintManager.h b/power-libperfmgr/aidl/tests/mocks/MockHintManager.h
+index 3d9c17acb6455443e62a8e88b5dd2b528854bbe0..a2550d4fa06720c301247be8e15559caffb1bf16 100644
+--- a/power-libperfmgr/aidl/tests/mocks/MockHintManager.h
++++ b/power-libperfmgr/aidl/tests/mocks/MockHintManager.h
+@@ -36,6 +36,8 @@ class MockHintManager {
+     MOCK_METHOD(bool, IsHintEnabled, (const std::string &hint_type), (const));
+     MOCK_METHOD(bool, SetAdpfProfile, (const std::string &profile_name), ());
+     MOCK_METHOD(std::shared_ptr<::android::perfmgr::AdpfConfig>, GetAdpfProfile, (), (const));
++    MOCK_METHOD(std::shared_ptr<::android::perfmgr::AdpfConfig>, GetAdpfProfile,
++                (const std::string &node_name), (const));
+     MOCK_METHOD(bool, IsAdpfProfileSupported, (const std::string &name), (const));
+     MOCK_METHOD(std::vector<std::string>, GetHints, (), (const));
+     MOCK_METHOD(::android::perfmgr::HintStats, GetHintStats, (const std::string &hint_type),
+-- 
+2.53.0
+

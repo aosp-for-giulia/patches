@@ -1,0 +1,159 @@
+From c9678f8d7e04328f6c18fe7a2a3635a60112309d Mon Sep 17 00:00:00 2001
+From: 0mar99 <omarag9099@gmail.com>
+Date: Sat, 26 Dec 2026 03:08:28 +0000
+Subject: power-libperfmgr: Enforce sustained performance mode across PowerExt
+
+Share sustained performance mode state between Power and PowerExt so enabling SUSTAINED_PERFORMANCE through either interface stays synchronized and PowerExt::setBoost suppresses non-canceling boosts while sustained performance is active.
+
+Signed-off-by: 0mar99 <omarag9099@gmail.com>
+---
+ power-libperfmgr/aidl/Power.cpp    | 41 +++++++++++++++++++-----------
+ power-libperfmgr/aidl/Power.h      |  5 +++-
+ power-libperfmgr/aidl/PowerExt.cpp |  9 ++++++-
+ 3 files changed, 38 insertions(+), 17 deletions(-)
+
+diff --git a/power-libperfmgr/aidl/Power.cpp b/power-libperfmgr/aidl/Power.cpp
+index 32a317cdce8cfd5cbb47a7b27590029c623194c6..1b5fd6664523e0453ae366ea695ac3cad4bb6389 100644
+--- a/power-libperfmgr/aidl/Power.cpp
++++ b/power-libperfmgr/aidl/Power.cpp
+@@ -54,17 +54,34 @@ constexpr char kPowerHalRenderingProp[] = "vendor.powerhal.rendering";
+ extern bool isDeviceSpecificModeSupported(Mode type, bool* _aidl_return);
+ extern bool setDeviceSpecificMode(Mode type, bool enabled);
+ 
++std::atomic<bool> Power::sSustainedPerfModeOn{false};
++
++bool Power::isSustainedPerfModeOn() {
++    return sSustainedPerfModeOn.load();
++}
++
++void Power::setSustainedPerformance(bool enabled) {
++    if (enabled) {
++        if (!sSustainedPerfModeOn.exchange(true)) {
++            HintManager::GetInstance()->DoHint("SUSTAINED_PERFORMANCE");
++        }
++    } else {
++        if (sSustainedPerfModeOn.exchange(false)) {
++            HintManager::GetInstance()->EndHint("SUSTAINED_PERFORMANCE");
++        }
++    }
++}
++
+ Power::Power()
+-    : mInteractionHandler(nullptr),
+-      mSustainedPerfModeOn(false) {
++    : mInteractionHandler(nullptr) {
++    sSustainedPerfModeOn.store(false);
+     mInteractionHandler = std::make_unique<InteractionHandler>();
+     mInteractionHandler->Init();
+ 
+     std::string state = ::android::base::GetProperty(kPowerHalStateProp, "");
+     if (state == "SUSTAINED_PERFORMANCE") {
+         LOG(INFO) << "Initialize with SUSTAINED_PERFORMANCE on";
+-        HintManager::GetInstance()->DoHint("SUSTAINED_PERFORMANCE");
+-        mSustainedPerfModeOn = true;
++        setSustainedPerformance(true);
+     } else {
+         LOG(INFO) << "Initialize PowerHAL";
+     }
+@@ -99,16 +116,10 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
+ 
+     switch (type) {
+         case Mode::SUSTAINED_PERFORMANCE:
+-            if (enabled && !mSustainedPerfModeOn) {
+-                HintManager::GetInstance()->DoHint("SUSTAINED_PERFORMANCE");
+-                mSustainedPerfModeOn = true;
+-            } else if (!enabled && mSustainedPerfModeOn) {
+-                HintManager::GetInstance()->EndHint("SUSTAINED_PERFORMANCE");
+-                mSustainedPerfModeOn = false;
+-            }
++            setSustainedPerformance(enabled);
+             break;
+         case Mode::LAUNCH:
+-            if (mSustainedPerfModeOn) {
++            if (isSustainedPerfModeOn()) {
+                 break;
+             }
+             [[fallthrough]];
+@@ -155,7 +166,7 @@ ndk::ScopedAStatus Power::setBoost(Boost type, int32_t durationMs) {
+     ATRACE_NAME(("B:" + toString(type) + ":" + std::to_string(durationMs)).c_str());
+     switch (type) {
+         case Boost::INTERACTION:
+-            if (mSustainedPerfModeOn) {
++            if (isSustainedPerfModeOn()) {
+                 break;
+             }
+             mInteractionHandler->Acquire(durationMs);
+@@ -167,7 +178,7 @@ ndk::ScopedAStatus Power::setBoost(Boost type, int32_t durationMs) {
+         case Boost::AUDIO_LAUNCH:
+             [[fallthrough]];
+         default:
+-            if (mSustainedPerfModeOn) {
++            if (isSustainedPerfModeOn()) {
+                 break;
+             }
+             if (durationMs > 0) {
+@@ -200,7 +211,7 @@ binder_status_t Power::dump(int fd, const char **, uint32_t) {
+             "HintManager Running: %s\n"
+             "SustainedPerformanceMode: %s\n",
+             boolToString(HintManager::GetInstance()->IsRunning()),
+-            boolToString(mSustainedPerfModeOn)));
++            boolToString(isSustainedPerfModeOn())));
+     // Dump nodes through libperfmgr
+     HintManager::GetInstance()->DumpToFd(fd);
+     PowerSessionManager<>::getInstance()->dumpToFd(fd);
+diff --git a/power-libperfmgr/aidl/Power.h b/power-libperfmgr/aidl/Power.h
+index 2c7538f70619c2d086a368f9ade3fc910a8a5566..fa256e27932e445a228d04038f66866790ea1892 100644
+--- a/power-libperfmgr/aidl/Power.h
++++ b/power-libperfmgr/aidl/Power.h
+@@ -60,10 +60,13 @@ class Power : public ::aidl::android::hardware::power::BnPower {
+     ndk::ScopedAStatus sendCompositionData(const std::vector<CompositionData> &in_data) override;
+     ndk::ScopedAStatus sendCompositionUpdate(const CompositionUpdate &in_update) override;
+ 
++    static bool isSustainedPerfModeOn();
++    static void setSustainedPerformance(bool enabled);
++
+   private:
+     void initSupportStatus();
+     std::unique_ptr<InteractionHandler> mInteractionHandler;
+-    std::atomic<bool> mSustainedPerfModeOn;
++    static std::atomic<bool> sSustainedPerfModeOn;
+     int32_t mServiceVersion;
+     SupportInfo mSupportInfo;
+ };
+diff --git a/power-libperfmgr/aidl/PowerExt.cpp b/power-libperfmgr/aidl/PowerExt.cpp
+index 885a7f36c1bbc1268b925f06fc6631c07ea6f6dc..3b230961e90ff33e9f1acc355cd88d638442c891 100644
+--- a/power-libperfmgr/aidl/PowerExt.cpp
++++ b/power-libperfmgr/aidl/PowerExt.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include <mutex>
+ 
++#include "Power.h"
+ #include "PowerSessionManager.h"
+ 
+ namespace aidl {
+@@ -45,7 +46,9 @@ ndk::ScopedAStatus PowerExt::setMode(const std::string &mode, bool enabled) {
+     LOG(DEBUG) << "PowerExt setMode: " << mode << " to: " << enabled;
+     ATRACE_NAME(("xM:" + mode + ":" + (enabled ? "on" : "off")).c_str());
+ 
+-    if (enabled) {
++    if (mode == "SUSTAINED_PERFORMANCE") {
++        Power::setSustainedPerformance(enabled);
++    } else if (enabled) {
+         HintManager::GetInstance()->DoHint(mode);
+     } else {
+         HintManager::GetInstance()->EndHint(mode);
+@@ -72,6 +75,10 @@ ndk::ScopedAStatus PowerExt::setBoost(const std::string &boost, int32_t duration
+     LOG(DEBUG) << "PowerExt setBoost: " << boost << " duration: " << durationMs;
+     ATRACE_NAME(("xB:" + boost + ":" + std::to_string(durationMs)).c_str());
+ 
++    if (Power::isSustainedPerfModeOn() && durationMs >= 0) {
++        return ndk::ScopedAStatus::ok();
++    }
++
+     if (durationMs > 0) {
+         HintManager::GetInstance()->DoHint(boost, std::chrono::milliseconds(durationMs));
+     } else if (durationMs == 0) {
+-- 
+2.53.0
+

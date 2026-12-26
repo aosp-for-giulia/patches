@@ -1,0 +1,264 @@
+From 350ad9e83e6a0f098cc8b8c3dedc86a35ce10bfa Mon Sep 17 00:00:00 2001
+From: 0mar99 <omarag9099@gmail.com>
+Date: Sat, 26 Dec 2026 03:08:27 +0000
+Subject: libperfmgr: Fix MaskHint locking, EndHint propagation, and efficiency
+ validation
+
+Lock the masked target hint mutex rather than the requester mutex when updating mask_requesters in DoHintAction and EndHintAction so concurrent mask updates and IsHintEnabled checks synchronize on the same lock. Propagate EndHint calls to enabled DoHint child actions with cycle protection so canceling a composite hint also ends its active child hints, and validate UclampMax_EfficientOffset alongside UclampMax_EfficientBase when parsing AdpfConfig.
+
+Change-Id: I682553e165bc82512b1b4dc887e6b14e471613ad
+Signed-off-by: 0mar99 <omarag9099@gmail.com>
+---
+ power-libperfmgr/libperfmgr/HintManager.cc    | 66 ++++++++++----
+ .../libperfmgr/include/perfmgr/HintManager.h  |  5 ++
+ .../libperfmgr/tests/HintManagerTest.cc       | 88 +++++++++++++++++++
+ 3 files changed, 144 insertions(+), 15 deletions(-)
+
+diff --git a/power-libperfmgr/libperfmgr/HintManager.cc b/power-libperfmgr/libperfmgr/HintManager.cc
+index 0acb168c891c70656d68e07c4231284495529485..c462af8bcaafb84f23f3c067a368078f008a7831 100644
+--- a/power-libperfmgr/libperfmgr/HintManager.cc
++++ b/power-libperfmgr/libperfmgr/HintManager.cc
+@@ -31,6 +31,7 @@
+ #include <algorithm>
+ #include <set>
+ #include <string>
++#include <unordered_set>
+ 
+ #include "perfmgr/EventNode.h"
+ #include "perfmgr/FileNode.h"
+@@ -44,6 +45,19 @@ namespace {
+ constexpr std::chrono::milliseconds kMilliSecondZero = std::chrono::milliseconds(0);
+ constexpr std::chrono::steady_clock::time_point kTimePointMax =
+         std::chrono::steady_clock::time_point::max();
++
++bool IsHintActionEnabled(const HintAction &action) {
++    if (!action.enable_property.empty() &&
++        !android::base::GetBoolProperty(action.enable_property, true)) {
++        // Disabled action based on its control property
++        return false;
++    }
++    if ((action.enable_flag != nullptr && !action.enable_flag()) ||
++        (action.disable_flag != nullptr && action.disable_flag())) {
++        return false;
++    }
++    return true;
++}
+ }  // namespace
+ 
+ using ::android::base::GetProperty;
+@@ -140,13 +154,7 @@ void HintManager::EndHintStatus(const std::string &hint_type) {
+ 
+ void HintManager::DoHintAction(const std::string &hint_type) {
+     for (auto &action : actions_.at(hint_type).hint_actions) {
+-        if (!action.enable_property.empty() &&
+-            !android::base::GetBoolProperty(action.enable_property, true)) {
+-            // Disabled action based on its control property
+-            continue;
+-        }
+-        if ((action.enable_flag != nullptr && !action.enable_flag()) ||
+-            (action.disable_flag != nullptr && action.disable_flag())) {
++        if (!IsHintActionEnabled(action)) {
+             continue;
+         }
+         switch (action.type) {
+@@ -160,7 +168,7 @@ void HintManager::DoHintAction(const std::string &hint_type) {
+                 if (actions_.find(action.value) == actions_.end()) {
+                     LOG(ERROR) << "Failed to find " << action.value << " action";
+                 } else {
+-                    std::lock_guard<std::mutex> lock(actions_.at(hint_type).hint_lock);
++                    std::lock_guard<std::mutex> lock(actions_.at(action.value).hint_lock);
+                     actions_.at(action.value).mask_requesters.insert(hint_type);
+                 }
+                 break;
+@@ -174,11 +182,27 @@ void HintManager::DoHintAction(const std::string &hint_type) {
+ }
+ 
+ void HintManager::EndHintAction(const std::string &hint_type) {
++    std::unordered_set<std::string> visited{hint_type};
++    EndHintActionInternal(hint_type, visited);
++}
++
++void HintManager::EndHintActionInternal(const std::string &hint_type,
++                                          std::unordered_set<std::string> &visited) {
+     for (auto &action : actions_.at(hint_type).hint_actions) {
+-        if (action.type == HintActionType::MaskHint &&
+-            actions_.find(action.value) != actions_.end()) {
+-            std::lock_guard<std::mutex> lock(actions_.at(hint_type).hint_lock);
+-            actions_.at(action.value).mask_requesters.erase(hint_type);
++        switch (action.type) {
++            case HintActionType::MaskHint:
++                if (actions_.find(action.value) != actions_.end()) {
++                    std::lock_guard<std::mutex> lock(actions_.at(action.value).hint_lock);
++                    actions_.at(action.value).mask_requesters.erase(hint_type);
++                }
++                break;
++            case HintActionType::DoHint:
++                if (IsHintActionEnabled(action)) {
++                    EndHintInternal(action.value, visited);
++                }
++                break;
++            default:
++                break;
+         }
+     }
+ }
+@@ -214,12 +238,24 @@ bool HintManager::DoHint(const std::string& hint_type,
+ }
+ 
+ bool HintManager::EndHint(const std::string& hint_type) {
++    std::unordered_set<std::string> visited;
++    return EndHintInternal(hint_type, visited);
++}
++
++bool HintManager::EndHintInternal(const std::string &hint_type,
++                                  std::unordered_set<std::string> &visited) {
+     LOG(VERBOSE) << "End Powerhint: " << hint_type;
+-    if (!ValidateHint(hint_type) || !nm_->Cancel(actions_.at(hint_type).node_actions, hint_type)) {
++    if (!ValidateHint(hint_type)) {
++        return false;
++    }
++    if (!visited.insert(hint_type).second) {
++        return true;
++    }
++    if (!nm_->Cancel(actions_.at(hint_type).node_actions, hint_type)) {
+         return false;
+     }
+     EndHintStatus(hint_type);
+-    EndHintAction(hint_type);
++    EndHintActionInternal(hint_type, visited);
+     return true;
+ }
+ 
+@@ -1029,7 +1065,7 @@ std::vector<std::shared_ptr<AdpfConfig>> HintManager::ParseAdpfConfigs(
+             }
+         }
+ 
+-        if (uclampMaxEfficientBase.has_value() != uclampMaxEfficientBase.has_value()) {
++        if (uclampMaxEfficientBase.has_value() != uclampMaxEfficientOffset.has_value()) {
+             LOG(ERROR) << "Part of the power efficiency configuration is missing!";
+             adpfs_parsed.clear();
+             return adpfs_parsed;
+diff --git a/power-libperfmgr/libperfmgr/include/perfmgr/HintManager.h b/power-libperfmgr/libperfmgr/include/perfmgr/HintManager.h
+index f1159ac1ac443521b6c98118196e8de0eaa3e955..64a45d03e40b3800eeb6729822ca2b30d021b375 100644
+--- a/power-libperfmgr/libperfmgr/include/perfmgr/HintManager.h
++++ b/power-libperfmgr/libperfmgr/include/perfmgr/HintManager.h
+@@ -27,6 +27,7 @@
+ #include <set>
+ #include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -208,6 +209,10 @@ class HintManager {
+     // Dump the "OtherConfigs" parts in the parsed configuration file.
+     void DumpOtherConfigs(int fd);
+ 
++    bool EndHintInternal(const std::string &hint_type, std::unordered_set<std::string> &visited);
++    void EndHintActionInternal(const std::string &hint_type,
++                               std::unordered_set<std::string> &visited);
++
+     sp<NodeLooperThread> nm_;
+     std::unordered_map<std::string, Hint> actions_;
+     std::vector<std::shared_ptr<AdpfConfig>> adpfs_;
+diff --git a/power-libperfmgr/libperfmgr/tests/HintManagerTest.cc b/power-libperfmgr/libperfmgr/tests/HintManagerTest.cc
+index 1a10d4ec41fa07f0ef0296cbb5640f8b7fcefeb2..c5bbbda56b23bb54abc535c91812b739dd6f4a97 100644
+--- a/power-libperfmgr/libperfmgr/tests/HintManagerTest.cc
++++ b/power-libperfmgr/libperfmgr/tests/HintManagerTest.cc
+@@ -1231,5 +1231,93 @@ TEST_F(HintManagerTest, DisableFlag) {
+     VERIFY_PROPERTY_VALUE(prop_, "LOW");
+ }
+ 
++TEST_F(HintManagerTest, EndHintPropagatesDoHintTest) {
++    TemporaryFile json_file;
++    ASSERT_TRUE(android::base::WriteStringToFile(kJSON_RAW, json_file.path)) << strerror(errno);
++    HintManager *hm = HintManager::GetFromJSON(json_file.path, true);
++    ASSERT_NE(nullptr, hm);
++
++    // DO_LAUNCH_MODE triggers LAUNCH via DoHint and EndHint should propagate to LAUNCH.
++    EXPECT_TRUE(hm->DoHint("DO_LAUNCH_MODE"));
++    std::this_thread::sleep_for(kSLEEP_TOLERANCE_MS);
++    VERIFY_PATH_VALUE(files_[0 + 2]->path, "1134000");
++    VERIFY_PATH_VALUE(files_[1 + 2]->path, "1512000");
++    VERIFY_PROPERTY_VALUE(prop_, "HIGH");
++
++    EXPECT_TRUE(hm->EndHint("DO_LAUNCH_MODE"));
++    std::this_thread::sleep_for(kSLEEP_TOLERANCE_MS);
++    VERIFY_PATH_VALUE(files_[0 + 2]->path, "384000");
++    VERIFY_PATH_VALUE(files_[1 + 2]->path, "384000");
++    VERIFY_PROPERTY_VALUE(prop_, "NONE");
++}
++
++TEST_F(HintManagerTest, EndHintCycleSafeAndFlagAwareTest) {
++    std::string json_doc = kJSON_RAW;
++    const std::string extra_actions = R"(
++        {
++            "PowerHint": "DO_FLAG_CHILD",
++            "Type": "DoHint",
++            "Value": "INTERACTION",
++            "EnableFlag": "test_flag"
++        },
++        {
++            "PowerHint": "CYCLE_A",
++            "Node": "ModeProperty",
++            "Value": "HIGH",
++            "Duration": 0
++        },
++        {
++            "PowerHint": "CYCLE_A",
++            "Type": "DoHint",
++            "Value": "CYCLE_B"
++        },
++        {
++            "PowerHint": "CYCLE_B",
++            "Type": "DoHint",
++            "Value": "CYCLE_A"
++        },
++    )";
++    size_t pos = json_doc.find(R"("PowerHint": "INTERACTION")");
++    ASSERT_NE(std::string::npos, pos);
++    pos = json_doc.rfind('{', pos);
++    json_doc.insert(pos, extra_actions);
++
++    TemporaryFile json_file;
++    ASSERT_TRUE(android::base::WriteStringToFile(json_doc, json_file.path)) << strerror(errno);
++    HintManager *hm = HintManager::GetFromJSON(json_file.path, true);
++    ASSERT_NE(nullptr, hm);
++
++    // Cycle A <-> B via DoHint must not infinite-loop when EndHint is called.
++    EXPECT_TRUE(hm->EndHint("CYCLE_A"));
++
++    // If the DoHint action is disabled by its flag, EndHint on parent must not end child.
++    FlagProvider::GetInstance().ClearOverrides();
++    FlagProvider::GetInstance().OverrideValue(powerhal::flags::test_flag, false);
++    EXPECT_TRUE(hm->DoHint("INTERACTION"));
++    std::this_thread::sleep_for(kSLEEP_TOLERANCE_MS);
++    VERIFY_PROPERTY_VALUE(prop_, "LOW");
++    EXPECT_TRUE(hm->EndHint("DO_FLAG_CHILD"));
++    std::this_thread::sleep_for(kSLEEP_TOLERANCE_MS);
++    VERIFY_PROPERTY_VALUE(prop_, "LOW");
++
++    // Once enabled, EndHint on parent propagates to the child hint.
++    FlagProvider::GetInstance().OverrideValue(powerhal::flags::test_flag, true);
++    EXPECT_TRUE(hm->EndHint("DO_FLAG_CHILD"));
++    std::this_thread::sleep_for(kSLEEP_TOLERANCE_MS);
++    VERIFY_PROPERTY_VALUE(prop_, "NONE");
++    FlagProvider::GetInstance().ClearOverrides();
++}
++
++TEST_F(HintManagerTest, ParseAdpfConfigsWithBrokenPowerEfficiencyConfig) {
++    std::string json_doc = std::string(kJSON_ADPF);
++    std::string from = R"("Name": "ADPF_SF",)";
++    size_t start_pos = json_doc.find(from);
++    ASSERT_NE(std::string::npos, start_pos);
++    json_doc.replace(start_pos, from.length(),
++                     R"("Name": "ADPF_SF", "UclampMax_EfficientBase": 500,)");
++    std::vector<std::shared_ptr<AdpfConfig>> adpfs = HintManager::ParseAdpfConfigs(json_doc);
++    EXPECT_EQ(0u, adpfs.size());
++}
++
+ }  // namespace perfmgr
+ }  // namespace android
+-- 
+2.53.0
+
